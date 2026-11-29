@@ -11,6 +11,16 @@ import os
 import requests
 from datetime import datetime
 
+from active_defense import (
+    block_ip,
+    get_blocked_ips,
+    get_defense_stats,
+    is_auto_block_enabled,
+    is_ip_blocked,
+    record_blocked_hit,
+)
+from alert_notifier import get_alert_history, send_omnichannel_alert
+
 app = Flask(__name__)
 
 SHARED_FILE = os.path.join(os.path.dirname(__file__), "shared_attacks.json")
@@ -125,10 +135,34 @@ ATTACK_PAGE_HTML = """
 </div>
 
 <script>
-  // Hiển thị IP người dùng
+  function showBlockedState(ip, info) {
+    const btn = document.getElementById('btn');
+    const box = document.getElementById('status-box');
+    const txt = document.getElementById('status-text');
+    box.className = 'status-box show error';
+    txt.innerHTML = `
+      <span style="color:#00d4ff; font-weight:bold;">🔒 KẾT NỐI BỊ CHẶN BỞI AWS NIPS!</span><br><br>
+      🌐 IP của bạn: <b>${ip}</b><br>
+      🛡️ Trạng thái: <b>ĐANG BỊ CÔ LẬP (QUARANTINED)</b><br>
+      ⚙️ Cơ chế: <b>${(info && info.method) || 'NIPS Quarantine Firewall'}</b><br>
+      ⏰ Thời điểm chặn: <b>${(info && info.blocked_at) || 'Vừa xong'}</b><br><br>
+      <span style="color:#ff8888">Mọi gói tin tấn công tiếp theo đã bị tường lửa đánh chặn!</span>
+    `;
+    btn.disabled = true;
+    btn.textContent = '🚫 IP ĐÃ BỊ PHONG TỎA (403)';
+    btn.style.background = 'linear-gradient(135deg,#004466,#002233)';
+    btn.style.color = '#00d4ff';
+  }
+
+  // Hiển thị IP người dùng & kiểm tra trạng thái NIPS
   fetch('/api/myip')
     .then(r=>r.json())
-    .then(d=>{ document.getElementById('myip').textContent = d.ip || 'Không xác định'; })
+    .then(d=>{
+      document.getElementById('myip').textContent = d.ip || 'Không xác định';
+      if (d.blocked) {
+        showBlockedState(d.ip, d.block_info);
+      }
+    })
     .catch(()=>{ document.getElementById('myip').textContent = 'Không xác định'; });
 
   async function doAttack() {
@@ -144,17 +178,42 @@ ATTACK_PAGE_HTML = """
     try {
       const res = await fetch('/api/attack', {method:'POST'});
       const data = await res.json();
+      if (res.status === 403 || data.blocked) {
+        showBlockedState(data.ip, data);
+        return;
+      }
       if (data.success) {
+        let nipsHtml = '';
+        if (data.auto_blocked) {
+          nipsHtml = `
+            <div style="margin-top:10px; padding:8px; background:#002233; border:1px solid #00d4ff; border-radius:6px; color:#00d4ff;">
+              🛡️ <b>NIPS AUTO-BLOCK ĐÃ KÍCH HOẠT!</b><br>
+              Đã cô lập IP trong <b>${data.mitigation_ms} ms</b> (${data.method}).<br>
+              <small style="color:#aaddff">Thử bấm tấn công lần nữa để kiểm chứng tường lửa chặn 403!</small>
+            </div>
+          `;
+          btn.disabled = false;
+          btn.textContent = '🔁 THỬ TẤN CÔNG LẠI (SẼ BỊ CHẶN)';
+          btn.style.background = 'linear-gradient(135deg,#ff8800,#cc6600)';
+        } else {
+          nipsHtml = `
+            <span style="color:#ff8800">👀 Nhìn lên màn hình chiếu!</span><br>
+            <span style="color:#ff8800">Hệ thống NIDS đã phát hiện bạn!</span>
+          `;
+          btn.textContent = '🚨 Đã bị phát hiện!';
+          btn.style.background = 'linear-gradient(135deg,#ff8800,#cc6600)';
+        }
+        const alertLine = data.alert_dispatched
+          ? `<div style="margin-top:8px; color:#00ff90; font-size:12px;">📲 Cảnh báo tức thì đã bắn tới: <b>${(data.alert_channels || []).map(c => c.channel).join(', ')}</b></div>`
+          : '';
         txt.innerHTML = `
-          <span class="sent">✅ TẤN CÔNG THÀNH CÔNG!</span><br><br>
+          <span class="sent">✅ TẤN CÔNG ĐÃ GỬI!</span><br><br>
           🌐 IP của bạn: <b>${data.ip}</b><br>
           📍 Vị trí: <b>${data.city}, ${data.country}</b><br>
           ⏰ Thời gian: <b>${data.time}</b><br><br>
-          <span style="color:#ff8800">👀 Nhìn lên màn hình chiếu!</span><br>
-          <span style="color:#ff8800">Hệ thống NIDS đã phát hiện bạn!</span>
+          ${nipsHtml}
+          ${alertLine}
         `;
-        btn.textContent = '🚨 Đã bị phát hiện!';
-        btn.style.background = 'linear-gradient(135deg,#ff8800,#cc6600)';
       } else {
         throw new Error(data.error || 'Lỗi không xác định');
       }
@@ -237,16 +296,37 @@ def index():
 
 @app.route("/api/myip")
 def my_ip():
-    """Trả về IP của client để hiển thị trên trang."""
+    """Trả về IP của client và trạng thái phong tỏa NIPS (nếu có)."""
     ip = get_client_ip()
-    return jsonify({"ip": ip})
+    block_info = is_ip_blocked(ip)
+    return jsonify({
+        "ip": ip,
+        "blocked": bool(block_info),
+        "block_info": block_info,
+        "auto_block_enabled": is_auto_block_enabled(),
+    })
 
 
 @app.route("/api/attack", methods=["POST"])
 def receive_attack():
-    """Nhận tấn công từ điện thoại, geolocate, lưu file → dashboard sẽ đọc."""
+    """Nhận tấn công từ điện thoại, kiểm tra tường lửa NIPS, geolocate và lưu file."""
     ip = get_client_ip()
     now = datetime.now()
+
+    existing_block = is_ip_blocked(ip)
+    if existing_block:
+        updated = record_blocked_hit(ip) or existing_block
+        print(f"\n[🛡️ NIPS BLOCKED] Từ chối tấn công lặp lại từ IP đã cô lập: {ip} (hits: {updated.get('hits_blocked')})")
+        return jsonify({
+            "success": False,
+            "blocked": True,
+            "ip": ip,
+            "reason": updated.get("reason", "Quarantined"),
+            "blocked_at": updated.get("blocked_at", now.strftime("%H:%M:%S")),
+            "method": updated.get("method", "NIPS Quarantine Firewall"),
+            "hits_blocked": updated.get("hits_blocked", 1),
+            "message": "IP của bạn đã bị hệ thống AWS NIPS cô lập!",
+        }), 403
 
     print(f"\n[⚠️  QR ATTACK] IP: {ip} | Thời gian: {now.strftime('%H:%M:%S')}")
 
@@ -265,8 +345,39 @@ def receive_attack():
         "type": "qr_live_attack",
     }
 
+    auto_blocked = False
+    mitigation_ms = None
+    method = None
+    if is_auto_block_enabled():
+        block_res = block_ip(
+            ip=ip,
+            reason="QR Live Attack (Simulated Intrusion)",
+            attack_type="qr_live_attack",
+            country=geo["country"],
+            city=geo["city"],
+            dst_port=5000,
+        )
+        auto_blocked = True
+        mitigation_ms = block_res["mitigation_ms"]
+        method = block_res["method"]
+        attack_data["nips_action"] = f"BLOCKED ({mitigation_ms} ms)"
+        print(f"    └─ 🛡️ [NIPS AUTO-BLOCK] Cô lập {ip} trong {mitigation_ms} ms via {method}")
+
     save_attack(attack_data)
     print(f"    └─ Đã lưu vào {SHARED_FILE}")
+
+    nips_status = f"🔒 ĐÃ CÔ LẬP ({mitigation_ms} ms)" if auto_blocked else "⚠️ Đã phát hiện (NIDS)"
+    alert_res = send_omnichannel_alert(
+        src_ip=ip,
+        dst_port=5000,
+        protocol="HTTPS/HTTP",
+        attack_type="🎯 QR LIVE ATTACK",
+        country=geo["country"],
+        city=geo["city"],
+        nips_status=nips_status,
+        force=True,
+        source="QR_DEMO",
+    )
 
     return jsonify({
         "success": True,
@@ -274,7 +385,21 @@ def receive_attack():
         "country": geo["country"],
         "city": geo["city"],
         "time": now.strftime("%H:%M:%S"),
+        "auto_blocked": auto_blocked,
+        "mitigation_ms": mitigation_ms,
+        "method": method,
+        "alert_dispatched": alert_res.get("dispatched", False),
+        "alert_channels": alert_res.get("channels", []),
         "message": "Attack recorded! Check the dashboard.",
+    })
+
+
+@app.route("/api/defense")
+def defense_status():
+    """Trả về trạng thái hệ thống phòng thủ chủ động NIPS."""
+    return jsonify({
+        "stats": get_defense_stats(),
+        "blocked_ips": get_blocked_ips(),
     })
 
 

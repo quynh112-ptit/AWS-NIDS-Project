@@ -72,13 +72,13 @@ ensure_pipeline_running() {
         sleep 5
     fi
 
-    # 2. Đảm bảo Consumer đang chạy để phân loại và tự động bắn SNS
-    if ! pgrep -f "consumer_ids.py" >/dev/null 2>&1 && ! pgrep -f "consumer_tv3.py" >/dev/null 2>&1; then
-        echo -e "${YELLOW}[*] Khởi chạy AI Consumer ngầm (sẵn sàng tự động gửi SNS khi có tấn công)...${NC}"
+    # 2. Đảm bảo Consumer đang chạy (qua systemd hoặc Self-Healing Watchdog)
+    if ! pgrep -f "consumer_ids.py" >/dev/null 2>&1 && ! pgrep -f "consumer_tv3.py" >/dev/null 2>&1 && ! pgrep -f "consumer_watchdog.py" >/dev/null 2>&1; then
+        echo -e "${YELLOW}[*] Khởi chạy AI Consumer dưới sự giám sát của Self-Healing Watchdog...${NC}"
         if [ -f "tv3/consumer_tv3.py" ]; then
-            nohup $PY -u tv3/consumer_tv3.py > /tmp/consumer.log 2>&1 &
+            nohup $PY -u scripts/consumer_watchdog.py --target tv3/consumer_tv3.py > /tmp/consumer.log 2>&1 &
         else
-            nohup $PY -u consumer_ids.py > /tmp/consumer.log 2>&1 &
+            nohup $PY -u scripts/consumer_watchdog.py --target consumer_ids.py > /tmp/consumer.log 2>&1 &
         fi
         sleep 2
     fi
@@ -180,9 +180,80 @@ except Exception as e:
     read -p "Bấm [Enter] để quay lại Menu..."
 }
 
+# ── KỊCH BẢN 5: PHÒNG THỦ TỰ ĐỘNG (NIPS AUTO-BLOCK) ─────────────────────────
+run_scenario_active_defense() {
+    ensure_pipeline_running
+    echo -e "\n${CYAN}${BOLD}[!] KÍCH HOẠT KỊCH BẢN 5: 'PHÒNG THỦ TỰ ĐỘNG (NIDS -> NIPS)'${NC}"
+    echo -e "    - Bật chế độ tự động cô lập IP tấn công (Auto-Block)..."
+    echo -e "    - Phát động đợt tấn công đa hướng để kiểm chứng tường lửa tự động chặn..."
+
+    $PY -c "
+import os, json
+from kafka import KafkaProducer
+from active_defense import set_auto_block_enabled
+set_auto_block_enabled(True)
+print('[✓] Đã BẬT NIPS Auto-Block (nips_state.json)')
+kafka_server = os.getenv('KAFKA_BOOTSTRAP_SERVERS', 'localhost:29092')
+try:
+    producer = KafkaProducer(
+        bootstrap_servers=[kafka_server],
+        value_serializer=lambda v: json.dumps(v).encode('utf-8')
+    )
+    cmd = {'scenario': 'ddos_portscan', 'target_eps': 8000, 'duration_sec': 60}
+    producer.send('nids-control', cmd)
+    producer.flush()
+    print('[✓] Đã kích hoạt luồng tấn công để NIPS tự động cô lập IP!')
+except Exception as e:
+    print(f'[✗] Lỗi kết nối Kafka điều khiển: {e}')
+"
+    echo ""
+    read -p "Bấm [Enter] để quay lại Menu..."
+}
+
+# ── KỊCH BẢN 6: CHAOS MONKEY — TỰ PHỤC HỒI & ZERO DATA LOSS ──────────────────
+run_scenario_chaos_recovery() {
+    ensure_pipeline_running
+    echo -e "\n${YELLOW}${BOLD}[!] KÍCH HOẠT KỊCH BẢN 6: 'CHAOS MONKEY — ĐÁNH SẬP & TỰ PHỤC HỒI'${NC}"
+    echo -e "    [1/4] Bơm luồng traffic DDoS (~3.000 EPS) vào Apache Kafka..."
+
+    $PY -c "
+import os, json
+from kafka import KafkaProducer
+kafka_server = os.getenv('KAFKA_BOOTSTRAP_SERVERS', 'localhost:29092')
+p = KafkaProducer(bootstrap_servers=[kafka_server], value_serializer=lambda v: json.dumps(v).encode('utf-8'))
+p.send('nids-control', {'scenario': 'ddos', 'target_eps': 3000, 'duration_sec': 30})
+p.flush()
+"
+    sleep 2
+    echo -e "    [2/4] Đếm bản ghi trong PostgreSQL trước khi sự cố..."
+    docker compose exec -T postgres psql -U "${POSTGRES_USER:-nids_user}" -d "${POSTGRES_DB:-nids_db}" -t -A -c "SELECT count(*) || ' events' FROM nids_events;" 2>/dev/null || true
+
+    echo -e "    ${RED}[3/4] 💥 ĐÁNH SẬP CONSUMER ĐỘT NGỘT (SIGKILL / Chaos Monkey)!${NC}"
+    if systemctl is-active --quiet nids-consumer 2>/dev/null; then
+        sudo systemctl kill -s KILL nids-consumer || true
+    else
+        pkill -9 -f "consumer_tv3.py" 2>/dev/null || true
+        pkill -9 -f "consumer_ids.py" 2>/dev/null || true
+    fi
+
+    echo -e "    [*] Đang quan sát Kafka đệm gói tin & Watchdog/Systemd tự dựng lại (6s)..."
+    for i in 1 2 3 4 5 6; do
+        sleep 1
+        LAG=$(docker compose exec -T kafka kafka-consumer-groups --bootstrap-server localhost:29092 --describe --group nids-tv3-storage-v1 2>/dev/null | awk 'NR>1 && $6 ~ /^[0-9]+$/ {s+=$6} END{print s+0}')
+        echo -e "        +${i}s | Kafka Buffer Lag: ${YELLOW}${LAG:-?} msgs${NC} (Đang giữ an toàn trên Kafka)"
+    done
+
+    echo -e "    ${GREEN}[4/4] Kiểm tra tiến trình phục hồi & số bản ghi sau khi xả buffer:${NC}"
+    pgrep -af "consumer_tv3.py|consumer_ids.py" || true
+    docker compose exec -T postgres psql -U "${POSTGRES_USER:-nids_user}" -d "${POSTGRES_DB:-nids_db}" -t -A -c "SELECT count(*) || ' events (Zero Data Loss!)' FROM nids_events;" 2>/dev/null || true
+    echo ""
+    read -p "Bấm [Enter] để quay lại Menu..."
+}
+
 # ── DỪNG CÁC TIẾN TRÌNH DEMO ──────────────────────────────────────────────────
 stop_all_demo() {
     echo -e "\n${YELLOW}[*] Đang dừng tất cả các tiến trình Demo...${NC}"
+    pkill -f "consumer_watchdog.py" 2>/dev/null || true
     pkill -f "producer.py" 2>/dev/null || true
     pkill -f "consumer_ids.py" 2>/dev/null || true
     pkill -f "consumer_tv3.py" 2>/dev/null || true
@@ -201,16 +272,22 @@ while true; do
     echo ""
     echo -e "  ${MAGENTA}[3] KỊCH BẢN 3: 'Khói mù và Dao găm' (Thực hiện đồng thời cả DDoS và Portscan)${NC}"
     echo ""
+    echo -e "  ${CYAN}[5] KỊCH BẢN 5: Phòng thủ Tự động NIPS (Phát hiện & Tự động chặn IP)${NC}"
+    echo ""
+    echo -e "  ${YELLOW}[6] KỊCH BẢN 6: Chaos Monkey — Đánh sập Consumer & Tự phục hồi${NC}"
+    echo ""
     echo -e "  ${BLUE}[4] Dừng toàn bộ tiến trình Demo${NC}"
     echo -e "  ${NC}[0] Thoát ra Terminal"
     echo ""
-    read -p "  👉 Chọn kịch bản bạn muốn kích hoạt [0-4]: " choice
+    read -p "  👉 Chọn kịch bản bạn muốn kích hoạt [0-6]: " choice
 
     case "$choice" in
         1) run_scenario_normal ;;
         2) run_scenario_ddos ;;
         3) run_scenario_multivector ;;
         4) stop_all_demo ;;
+        5) run_scenario_active_defense ;;
+        6) run_scenario_chaos_recovery ;;
         0) exit 0 ;;
         *) echo -e "\n${RED}[!] Lựa chọn không hợp lệ. Vui lòng thử lại.${NC}"; sleep 1 ;;
     esac

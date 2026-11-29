@@ -2,8 +2,10 @@
 import json
 import math
 import os
+import sys
 import time
 from datetime import datetime
+from pathlib import Path
 
 import joblib
 import pandas as pd
@@ -11,6 +13,19 @@ import psycopg
 from kafka import KafkaConsumer
 
 from tv3_config import FEATURES, LABELS, ROOT, TOPIC, database_dsn, kafka_servers
+
+if str(ROOT.parent) not in sys.path:
+    sys.path.insert(0, str(ROOT.parent))
+from active_defense import block_ip, is_auto_block_enabled
+from alert_notifier import send_omnichannel_alert
+
+UPSERT_BLOCK_SQL = """
+INSERT INTO nids_blocked_ips (src_ip, reason, method, mitigation_ms, hits_blocked)
+VALUES (%s, %s, %s, %s, 1)
+ON CONFLICT (src_ip) DO UPDATE SET
+    hits_blocked = nids_blocked_ips.hits_blocked + 1,
+    last_seen = now()
+"""
 
 INSERT_SQL = """
 INSERT INTO nids_events
@@ -130,9 +145,37 @@ def main():
                     label_name = LABELS.get(pred_idx, f"Threat #{pred_idx}")
                     print(f"{label_name} | {row[3]}:{row[4]} | demo={row[8] or '-'}", flush=True)
                     
-                    # TỰ ĐỘNG BẮN CẢNH BÁO AWS SNS KHI PHÁT HIỆN TẤN CÔNG (pred_idx != 0)
-                    if sns and pred_idx != 0:
-                        trigger_sns_alert(sns, arn, label_name, row[3], row[4], row[5])
+                    # TỰ ĐỘNG BẮN CẢNH BÁO AWS SNS & TELEGRAM/WEBHOOK KHI PHÁT HIỆN TẤN CÔNG (pred_idx != 0)
+                    if pred_idx != 0:
+                        if sns:
+                            trigger_sns_alert(sns, arn, label_name, row[3], row[4], row[5])
+                        nips_msg = "⚠️ Đã phát hiện (NIDS)"
+                        if is_auto_block_enabled() and row[3] not in ("N/A", ""):
+                            res = block_ip(
+                                ip=row[3],
+                                reason=f"{label_name} (Port {row[4]})",
+                                attack_type=row[7],
+                                dst_port=row[4],
+                            )
+                            db.execute(
+                                UPSERT_BLOCK_SQL,
+                                (row[3], res["reason"], res["method"], float(res["mitigation_ms"])),
+                            )
+                            db.commit()
+                            nips_msg = f"🔒 ĐÃ CÔ LẬP ({res['mitigation_ms']} ms)"
+                            if res.get("is_new"):
+                                print(
+                                    f"🛡️ [NIPS AUTO-BLOCK] Đã cô lập {row[3]} trong {res['mitigation_ms']} ms ({res['method']})",
+                                    flush=True,
+                                )
+                        send_omnichannel_alert(
+                            src_ip=row[3],
+                            dst_port=row[4],
+                            protocol=row[5],
+                            attack_type=label_name,
+                            nips_status=nips_msg,
+                            source="TV3_CONSUMER",
+                        )
         except KeyboardInterrupt:
             print("Đã dừng Consumer TV3.", flush=True)
         finally:

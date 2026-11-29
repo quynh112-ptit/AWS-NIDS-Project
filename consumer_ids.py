@@ -12,6 +12,9 @@ import joblib
 import boto3
 from kafka import KafkaConsumer
 
+from active_defense import block_ip, is_auto_block_enabled
+from alert_notifier import send_omnichannel_alert
+
 try:
     from dotenv import load_dotenv
     load_dotenv()
@@ -125,6 +128,49 @@ BATCH_SIZE = 50  # Gom 50 gói tin rồi predict 1 lần → tăng throughput
 batch_data  = []
 batch_meta  = []
 
+def _process_batch(data_rows, meta_rows):
+    """Chuẩn hóa, dự đoán, cảnh báo SNS và tự động cô lập IP (nếu NIPS Auto-Block bật)."""
+    X_batch = np.array(data_rows)
+    X_scaled = scaler.transform(X_batch)
+    predictions = model.predict(X_scaled)
+    auto_block = is_auto_block_enabled()
+
+    for pred, meta in zip(predictions, meta_rows):
+        pred_int = int(pred)
+        label = LABEL_NAMES[pred_int]
+        src_ip = meta.get('src_ip', 'N/A')
+        dst_port = meta.get('dst_port', 'N/A')
+        protocol = meta.get('protocol', 'N/A')
+
+        if pred_int == 0:
+            print(f"\033[92m[Bình thường] {src_ip} → port {dst_port} | {label}\033[0m")
+        else:
+            print(f"\033[91m[TẤN CÔNG]    {src_ip} → port {dst_port} | {label}\033[0m")
+            send_sns_alert(src_ip, dst_port, protocol, label)
+            nips_msg = "⚠️ Đã phát hiện (NIDS)"
+            if auto_block and src_ip != 'N/A':
+                res = block_ip(
+                    ip=str(src_ip),
+                    reason=f"{label} (Port {dst_port})",
+                    attack_type=str(meta.get('traffic_type', 'attack')),
+                    dst_port=dst_port,
+                )
+                nips_msg = f"🔒 ĐÃ CÔ LẬP ({res['mitigation_ms']} ms)"
+                if res.get('is_new'):
+                    print(
+                        f"\033[96m🛡️ [NIPS AUTO-BLOCK] Đã cô lập IP {src_ip} "
+                        f"trong {res['mitigation_ms']} ms ({res['method']})\033[0m"
+                    )
+            send_omnichannel_alert(
+                src_ip=str(src_ip),
+                dst_port=dst_port,
+                protocol=protocol,
+                attack_type=label,
+                nips_status=nips_msg,
+                source="KAFKA_CONSUMER",
+            )
+
+
 try:
     for message in consumer:
         data = message.value
@@ -140,25 +186,7 @@ try:
         batch_meta.append(data)
 
         if len(batch_data) >= BATCH_SIZE:
-            # Chuẩn hóa và dự đoán cả batch một lần
-            X_batch   = np.array(batch_data)
-            X_scaled  = scaler.transform(X_batch)
-            predictions = model.predict(X_scaled)
-
-            for pred, meta in zip(predictions, batch_meta):
-                label = LABEL_NAMES[int(pred)]
-                src_ip    = meta.get('src_ip', 'N/A')
-                dst_port  = meta.get('dst_port', 'N/A')
-                protocol  = meta.get('protocol', 'N/A')
-
-                if int(pred) == 0:
-                    print(f"\033[92m[Bình thường] {src_ip} → port {dst_port} | {label}\033[0m")
-                else:
-                    print(f"\033[91m[TẤN CÔNG]    {src_ip} → port {dst_port} | {label}\033[0m")
-                    # TỰ ĐỘNG BẮN CẢNH BÁO AWS SNS KHI CÓ TẤN CÔNG
-                    send_sns_alert(src_ip, dst_port, protocol, label)
-
-            # Reset batch
+            _process_batch(batch_data, batch_meta)
             batch_data.clear()
             batch_meta.clear()
 
@@ -166,18 +194,6 @@ except KeyboardInterrupt:
     # Flush batch còn lại trước khi thoát
     if batch_data:
         print(f"\n[*] Đang flush {len(batch_data)} gói tin còn lại trong batch...")
-        X_batch      = np.array(batch_data)
-        X_scaled     = scaler.transform(X_batch)
-        predictions  = model.predict(X_scaled)
-        for pred, meta in zip(predictions, batch_meta):
-            label    = LABEL_NAMES[int(pred)]
-            src_ip   = meta.get('src_ip', 'N/A')
-            dst_port = meta.get('dst_port', 'N/A')
-            protocol = meta.get('protocol', 'N/A')
-            if int(pred) == 0:
-                print(f"\033[92m[Bình thường] {src_ip} → port {dst_port} | {label}\033[0m")
-            else:
-                print(f"\033[91m[TẤN CÔNG]    {src_ip} → port {dst_port} | {label}\033[0m")
-                send_sns_alert(src_ip, dst_port, protocol, label)
+        _process_batch(batch_data, batch_meta)
     print("[*] Dừng Consumer.")
     consumer.close()

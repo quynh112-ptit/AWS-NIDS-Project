@@ -12,3 +12,13 @@ CREATE TABLE IF NOT EXISTS nids_events (
     PRIMARY KEY (topic, partition_id, message_offset)
 );
 CREATE INDEX IF NOT EXISTS nids_events_observed_at_idx ON nids_events (observed_at DESC);
+
+CREATE TABLE IF NOT EXISTS nids_blocked_ips (
+    src_ip text PRIMARY KEY,
+    reason text NOT NULL,
+    method text NOT NULL DEFAULT 'NIPS Quarantine Firewall',
+    mitigation_ms double precision NOT NULL DEFAULT 0,
+    hits_blocked integer NOT NULL DEFAULT 1,
+    blocked_at timestamptz NOT NULL DEFAULT now(),
+    last_seen timestamptz NOT NULL DEFAULT now()
+);

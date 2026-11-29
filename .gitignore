@@ -22,6 +22,13 @@ env/
 
 # File runtime auto-generated
 shared_attacks.json
+blocked_ips.json
+nips_state.json
+recovery_state.json
+chaos_trigger.json
+alert_config.json
+alert_history.json
+local_demo_events.json
 
 # Bản sao lưu cục bộ
 backups/
