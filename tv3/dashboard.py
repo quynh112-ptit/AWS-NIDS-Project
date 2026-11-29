@@ -133,7 +133,7 @@ def _append_local_demo_events(scenario: str, count: int = 8) -> None:
 
     if pred != 0 and last_src:
         src_ip, port, proto = last_src
-        nips_msg = "🔒 ĐÃ CÔ LẬP TỰ ĐỘNG" if auto_block else "⚠️ Đã phát hiện (NIDS)"
+        nips_msg = "ĐÃ CÔ LẬP TỰ ĐỘNG" if auto_block else "Đã phát hiện (NIDS)"
         send_omnichannel_alert(
             src_ip=src_ip,
             dst_port=port,
@@ -243,29 +243,29 @@ with st.sidebar:
     heading("Mô phỏng tấn công")
     sc1, sc2 = st.columns(2)
     with sc1:
-        if st.button("🟢 Bình thường", use_container_width=True):
+        if st.button("Bình thường", use_container_width=True):
             _append_local_demo_events("normal", 10)
-        if st.button("🟠 Port Scan", use_container_width=True):
+        if st.button("Port Scan", use_container_width=True):
             _append_local_demo_events("port_scan", 5)
     with sc2:
-        if st.button("🔴 Bão DDoS", use_container_width=True):
+        if st.button("Bão DDoS", use_container_width=True):
             _append_local_demo_events("ddos", 12)
-        if st.button("🟣 Brute Force", use_container_width=True):
+        if st.button("Brute Force", use_container_width=True):
             _append_local_demo_events("brute_force", 5)
-    if st.button("🧹 Xóa dữ liệu demo cục bộ", use_container_width=True):
+    if st.button("Xóa dữ liệu demo cục bộ", use_container_width=True):
         LOCAL_EVENTS_FILE.unlink(missing_ok=True)
         st.rerun()
 
     st.divider()
     heading("Phòng thủ tự động (NIPS)")
     nips_on = is_auto_block_enabled()
-    nips_toggle = st.toggle("🛡️ Tự động chặn IP (Auto-Block)", value=nips_on)
+    nips_toggle = st.toggle("Tự động chặn IP (Auto-Block)", value=nips_on)
     if nips_toggle != nips_on:
         set_auto_block_enabled(nips_toggle)
     nips_stats = get_defense_stats()
     st.caption(f"Đang cô lập: **{nips_stats['blocked_ip_count']} IP** · Đã chặn: **{nips_stats['total_hits_blocked']} lượt**")
     blocked_list = get_blocked_ips()
-    with st.expander(f"📋 Danh sách IP bị cô lập ({len(blocked_list)})", expanded=False):
+    with st.expander(f"Danh sách IP bị cô lập ({len(blocked_list)})", expanded=False):
         if blocked_list:
             for b in blocked_list[:10]:
                 c_ip, c_btn = st.columns([2.2, 1])
@@ -273,7 +273,7 @@ with st.sidebar:
                 if c_btn.button("Gỡ", key=f"ub_{b['ip']}", use_container_width=True):
                     unblock_ip(b["ip"])
                     st.rerun()
-            if st.button("🔓 Gỡ chặn toàn bộ IP", use_container_width=True):
+            if st.button("Gỡ chặn toàn bộ IP", use_container_width=True):
                 clear_blocked_ips()
                 try:
                     with psycopg.connect(database_dsn(), connect_timeout=2) as db_rw:
@@ -290,12 +290,12 @@ with st.sidebar:
     rec_path = _PARENT / "recovery_state.json"
     if st.session_state.chaos_phase == "crashed":
         elapsed = time.time() - st.session_state.chaos_started_at
-        st.error(f"🔴 Consumer CRASHED ({elapsed:.1f}s) — Kafka đang đệm (0 mất)")
+        st.error(f"Consumer CRASHED ({elapsed:.1f}s) — Kafka đang đệm (0 mất)")
         if elapsed >= 3.5:
             st.session_state.chaos_phase = "recovering"
     elif st.session_state.chaos_phase == "recovering":
         elapsed = time.time() - st.session_state.chaos_started_at
-        st.warning("🟡 Watchdog đang khởi động lại Consumer...")
+        st.warning("Watchdog đang khởi động lại Consumer...")
         if elapsed >= 5.5:
             st.session_state.chaos_phase = "idle"
             st.session_state.chaos_last_rto = round(elapsed, 2)
@@ -303,14 +303,14 @@ with st.sidebar:
     elif rec_path.exists():
         try:
             rec = json.loads(rec_path.read_text(encoding="utf-8"))
-            st.caption(f"🟢 Watchdog: **{rec.get('status')}** (PID `{rec.get('consumer_pid') or '-'}` · RTO `{rec.get('last_rto_sec', 0)}s`)")
+            st.caption(f"Watchdog: **{rec.get('status')}** (PID `{rec.get('consumer_pid') or '-'}` · RTO `{rec.get('last_rto_sec', 0)}s`)")
         except Exception:
-            st.caption("🟢 Consumer: **ONLINE**")
+            st.caption("Consumer: **ONLINE**")
     else:
         rto_txt = f" · RTO gần nhất: **{st.session_state.chaos_last_rto}s**" if st.session_state.chaos_last_rto else ""
-        st.caption(f"🟢 Consumer: **ONLINE**{rto_txt}")
+        st.caption(f"Consumer: **ONLINE**{rto_txt}")
 
-    if st.button("💥 Giả lập sập Consumer", use_container_width=True):
+    if st.button("Giả lập sập Consumer", use_container_width=True):
         (_PARENT / "chaos_trigger.json").write_text(
             json.dumps({"action": "kill_consumer", "reason": "TV3 Sidebar Chaos Monkey"}),
             encoding="utf-8",
@@ -322,28 +322,28 @@ with st.sidebar:
     st.divider()
     heading("Cảnh báo Telegram / Webhook")
     alert_cfg = get_alert_config()
-    with st.expander("⚙️ Cấu hình Bot & Webhook", expanded=False):
+    with st.expander("Cấu hình Bot & Webhook", expanded=False):
         with st.form("tv3_alert_cfg"):
             al_en = st.toggle("Bật cảnh báo đa kênh", value=alert_cfg.get("enabled", True))
             tg_tok = st.text_input("Telegram Bot Token", value=alert_cfg.get("telegram_bot_token", ""), type="password")
             tg_cid = st.text_input("Telegram Chat ID", value=alert_cfg.get("telegram_chat_id", ""))
             dc_url = st.text_input("Discord Webhook URL", value=alert_cfg.get("discord_webhook_url", ""), type="password")
             sl_url = st.text_input("Slack Webhook URL", value=alert_cfg.get("slack_webhook_url", ""), type="password")
-            if st.form_submit_button("💾 Lưu cấu hình", use_container_width=True):
+            if st.form_submit_button("Lưu cấu hình", use_container_width=True):
                 save_alert_config(al_en, tg_tok, tg_cid, dc_url, sl_url)
                 st.success("Đã lưu!")
 
-    if st.button("📲 Gửi cảnh báo Test", use_container_width=True):
+    if st.button("Gửi cảnh báo Test", use_container_width=True):
         res_test = send_test_alert()
         chs = res_test.get("channels", [])
         st.success("Đã gửi: " + ", ".join(f"{c['channel']} ({c['latency_ms']}ms)" for c in chs))
 
     alert_hist = get_alert_history(limit=5)
-    with st.expander(f"📜 Lịch sử cảnh báo ({len(alert_hist)})", expanded=False):
+    with st.expander(f"Lịch sử cảnh báo ({len(alert_hist)})", expanded=False):
         if alert_hist:
             for a in alert_hist:
                 st.caption(f"**{a.get('time')}** · {a.get('attack_type')} (`{a.get('src_ip')}`) → {a.get('channels')}")
-            if st.button("🗑️ Xóa lịch sử cảnh báo", use_container_width=True):
+            if st.button("Xóa lịch sử cảnh báo", use_container_width=True):
                 clear_alert_history()
                 st.rerun()
         else:
